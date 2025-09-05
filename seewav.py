@@ -186,7 +186,7 @@ def draw_env(
             ctx.line_to(pad + step * delta, midrule - top_ratio * half)
             ctx.stroke()
             # Bottom segment
-            ctx.set_source_rgba(*fg_colors[i], 0.8)
+            ctx.set_source_rgba(*fg_colors[i], 0.6)
             ctx.move_to(pad + step * delta, midrule)
             ctx.line_to(pad + step * delta, midrule + bottom_ratio * half)
             ctx.stroke()
