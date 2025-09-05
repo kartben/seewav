@@ -19,6 +19,8 @@ import cairo
 import numpy as np
 import tqdm
 from PIL import Image, ImageOps
+import os
+from concurrent.futures import ProcessPoolExecutor
 
 _is_main = False
 
@@ -107,15 +109,16 @@ def envelope(wav, window, stride):
     Extract the envelope of the waveform `wav` (float[samples]), using average pooling
     with `window` samples and the given `stride`.
     """
-    # pos = np.pad(np.maximum(wav, 0), window // 2)
-    wav = np.pad(wav, window // 2)
-    out = []
-    for off in range(0, len(wav) - window, stride):
-        frame = wav[off : off + window]
-        out.append(np.maximum(frame, 0).mean())
-    out = np.array(out)
-    # Some form of audio compressor based on the sigmoid.
-    out = 1.9 * (sigmoid(2.5 * out) - 0.5)
+    # Vectorized average pooling using convolution and striding
+    padded = np.pad(wav, window // 2)
+    positive = np.maximum(padded, 0.0)
+    kernel = np.ones(window, dtype=positive.dtype) / float(window)
+    averaged = np.convolve(positive, kernel, mode="valid")
+    # Match the original number of steps produced by the Python loop
+    total_steps = (len(padded) - window) // stride
+    averaged = averaged[: total_steps * stride : stride]
+    # Apply compressor
+    out = 1.9 * (sigmoid(2.5 * averaged) - 0.5)
     return out
 
 
@@ -171,6 +174,70 @@ def interpole(x1, y1, x2, y2, x):
     return y1 + (y2 - y1) * (x - x1) / (x2 - x1)
 
 
+_render_state = {}
+
+
+def _init_render_worker(
+    envs,
+    rate,
+    bars,
+    speed,
+    smooth,
+    fg_colors,
+    bg_color,
+    size,
+    output_dir,
+    pos_factor,
+    bg_png_bytes,
+):
+    global _render_state
+    bg_surface = None
+    if bg_png_bytes is not None:
+        buf = BytesIO(bg_png_bytes)
+        bg_surface = cairo.ImageSurface.create_from_png(buf)
+    _render_state = {
+        "envs": envs,
+        "rate": rate,
+        "bars": bars,
+        "speed": speed,
+        "smooth": smooth,
+        "fg_colors": fg_colors,
+        "bg_color": bg_color,
+        "size": size,
+        "output_dir": output_dir,
+        "pos_factor": pos_factor,
+        "bg_surface": bg_surface,
+    }
+
+
+def _render_frame(idx):
+    s = _render_state
+    pos = idx * s["pos_factor"]
+    off = int(pos)
+    loc = pos - off
+    denvs = []
+    for env in s["envs"]:
+        env1 = env[off * s["bars"] : (off + 1) * s["bars"]]
+        env2 = env[(off + 1) * s["bars"] : (off + 2) * s["bars"]]
+        # we want loud parts to be updated faster
+        maxvol = math.log10(1e-4 + float(env2.max())) * 10
+        speedup = np.clip(interpole(-6, 0.5, 0, 2, maxvol), 0.5, 2)
+        w = sigmoid(s["speed"] * speedup * (loc - 0.5))
+        denv = (1 - w) * env1 + w * env2
+        denv *= s["smooth"]
+        denvs.append(denv)
+    out_path = Path(s["output_dir"]) / f"{idx:06d}.png"
+    draw_env(
+        denvs,
+        out_path,
+        s["fg_colors"],
+        s["bg_color"],
+        s["size"],
+        s["bg_surface"],
+    )
+    return True
+
+
 def visualize(
     audio,
     tmp,
@@ -188,6 +255,7 @@ def visualize(
     size=(400, 400),
     stereo=False,
     bg_image=None,
+    jobs=None,
 ):
     """
     Generate the visualisation for the `audio` file, using a `tmp` folder and saving the final
@@ -238,8 +306,8 @@ def visualize(
     frames = int(rate * duration)
     smooth = np.hanning(bars)
 
-    # Prepare background image surface once if provided
-    bg_surface = None
+    # Prepare background image once and share PNG bytes with workers
+    bg_png_bytes = None
     if bg_image is not None:
         try:
             img = Image.open(bg_image)
@@ -248,37 +316,59 @@ def visualize(
             img = ImageOps.fit(img, size, method=Image.LANCZOS)
             buf = BytesIO()
             img.save(buf, format="PNG")
-            buf.seek(0)
-            bg_surface = cairo.ImageSurface.create_from_png(buf)
+            bg_png_bytes = buf.getvalue()
         except Exception as err:
             fatal(f"Failed to load background image '{bg_image}': {err}")
             raise
 
-    print("Generating the frames...")
-    for idx in tqdm.tqdm(range(frames), unit=" frames", ncols=80):
-        pos = ((idx / rate) * sr) / stride / bars
-        off = int(pos)
-        loc = pos - off
-        denvs = []
-        for env in envs:
-            env1 = env[off * bars : (off + 1) * bars]
-            env2 = env[(off + 1) * bars : (off + 2) * bars]
+    pos_factor = (sr / rate) / stride / bars
+    if jobs is None:
+        jobs = os.cpu_count() or 1
 
-            # we want loud parts to be updated faster
-            maxvol = math.log10(1e-4 + env2.max()) * 10
-            speedup = np.clip(interpole(-6, 0.5, 0, 2, maxvol), 0.5, 2)
-            w = sigmoid(speed * speedup * (loc - 0.5))
-            denv = (1 - w) * env1 + w * env2
-            denv *= smooth
-            denvs.append(denv)
-        draw_env(
-            denvs,
-            tmp / f"{idx:06d}.png",
-            (fg_color, fg_color2),
-            bg_color,
-            size,
-            bg_surface,
-        )
+    print(f"Rendering the frames with {jobs} worker(s)...")
+    if jobs == 1:
+        for idx in tqdm.tqdm(range(frames), unit=" frames", ncols=80):
+            # Use the same worker code path to keep behavior consistent
+            _init_render_worker(
+                envs,
+                rate,
+                bars,
+                speed,
+                smooth,
+                (fg_color, fg_color2),
+                bg_color,
+                size,
+                str(tmp),
+                pos_factor,
+                bg_png_bytes,
+            )
+            _render_frame(idx)
+    else:
+        with ProcessPoolExecutor(
+            max_workers=jobs,
+            initializer=_init_render_worker,
+            initargs=(
+                envs,
+                rate,
+                bars,
+                speed,
+                smooth,
+                (fg_color, fg_color2),
+                bg_color,
+                size,
+                str(tmp),
+                pos_factor,
+                bg_png_bytes,
+            ),
+        ) as ex:
+            list(
+                tqdm.tqdm(
+                    ex.map(_render_frame, range(frames)),
+                    total=frames,
+                    unit=" frames",
+                    ncols=80,
+                )
+            )
 
     audio_cmd = []
     if seek is not None:
