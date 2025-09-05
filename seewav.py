@@ -13,10 +13,12 @@ import subprocess as sp
 import sys
 import tempfile
 from pathlib import Path
+from io import BytesIO
 
 import cairo
 import numpy as np
 import tqdm
+from PIL import Image, ImageOps
 
 _is_main = False
 
@@ -117,7 +119,7 @@ def envelope(wav, window, stride):
     return out
 
 
-def draw_env(envs, out, fg_colors, bg_color, size):
+def draw_env(envs, out, fg_colors, bg_color, size, bg_surface=None):
     """
     Internal function, draw a single frame (two frames for stereo) using cairo and save
     it to the `out` file as png. envs is a list of envelopes over channels, each env
@@ -128,9 +130,17 @@ def draw_env(envs, out, fg_colors, bg_color, size):
     ctx = cairo.Context(surface)
     ctx.scale(*size)
 
-    ctx.set_source_rgb(*bg_color)
-    ctx.rectangle(0, 0, 1, 1)
-    ctx.fill()
+    if bg_surface is not None:
+        # Draw background image in device coordinates (ignore normalized scale)
+        ctx.save()
+        ctx.identity_matrix()
+        ctx.set_source_surface(bg_surface, 0, 0)
+        ctx.paint()
+        ctx.restore()
+    else:
+        ctx.set_source_rgb(*bg_color)
+        ctx.rectangle(0, 0, 1, 1)
+        ctx.fill()
 
     K = len(envs)  # Number of waves to draw (waves are stacked vertically)
     T = len(envs[0])  # Numbert of time steps
@@ -177,6 +187,7 @@ def visualize(
     bg_color=(1, 1, 1),
     size=(400, 400),
     stereo=False,
+    bg_image=None,
 ):
     """
     Generate the visualisation for the `audio` file, using a `tmp` folder and saving the final
@@ -192,6 +203,7 @@ def visualize(
     `fg_color` is the rgb color to use for the foreground.
     `fg_color2` is the rgb color to use for the second wav if stereo is set.
     `bg_color` is the rgb color to use for the background.
+    `bg_image` is an optional path to an image used as the background; overrides bg_color.
     `size` is the `(width, height)` in pixels to generate.
     `stereo` is whether to create 2 waves.
     """
@@ -226,6 +238,22 @@ def visualize(
     frames = int(rate * duration)
     smooth = np.hanning(bars)
 
+    # Prepare background image surface once if provided
+    bg_surface = None
+    if bg_image is not None:
+        try:
+            img = Image.open(bg_image)
+            img = img.convert("RGBA")
+            # Cover-fit the image to target size while preserving aspect ratio
+            img = ImageOps.fit(img, size, method=Image.LANCZOS)
+            buf = BytesIO()
+            img.save(buf, format="PNG")
+            buf.seek(0)
+            bg_surface = cairo.ImageSurface.create_from_png(buf)
+        except Exception as err:
+            fatal(f"Failed to load background image '{bg_image}': {err}")
+            raise
+
     print("Generating the frames...")
     for idx in tqdm.tqdm(range(frames), unit=" frames", ncols=80):
         pos = ((idx / rate) * sr) / stride / bars
@@ -243,7 +271,14 @@ def visualize(
             denv = (1 - w) * env1 + w * env2
             denv *= smooth
             denvs.append(denv)
-        draw_env(denvs, tmp / f"{idx:06d}.png", (fg_color, fg_color2), bg_color, size)
+        draw_env(
+            denvs,
+            tmp / f"{idx:06d}.png",
+            (fg_color, fg_color2),
+            bg_color,
+            size,
+            bg_surface,
+        )
 
     audio_cmd = []
     if seek is not None:
@@ -374,6 +409,12 @@ def main():
         default=Path("out.mp4"),
         help="Path to output file. Default is ./out.mp4",
     )
+    parser.add_argument(
+        "--bg-image",
+        dest="bg_image",
+        type=Path,
+        help="Path to a background image file. If set, bars are drawn over it.",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         visualize(
@@ -392,6 +433,7 @@ def main():
             bg_color=[1.0 * bool(args.white)] * 3,
             size=(args.width, args.height),
             stereo=args.stereo,
+            bg_image=args.bg_image,
         )
 
 
