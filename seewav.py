@@ -451,14 +451,20 @@ def visualize(
         ]
         + audio_cmd
         + [
-            "-c:a",
-            "copy",
-            "-vcodec",
+            "-c:v",
             "libx264",
             "-crf",
             "10",
             "-pix_fmt",
             "yuv420p",
+            # Ensure YouTube-friendly audio and MP4 layout
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
             out.resolve(),
         ],
         check=True,
