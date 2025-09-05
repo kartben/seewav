@@ -131,6 +131,7 @@ def draw_env(
     bg_surface=None,
     rect_norm=None,
     bar_len_ratios=(1.0, 1.0),
+    fade_alpha=0.0,
 ):
     """
     Internal function, draw a single frame (two frames for stereo) using cairo and save
@@ -194,6 +195,12 @@ def draw_env(
     if rect_norm is not None:
         ctx.restore()
 
+    # Fade overlay (video only): draw black rectangle over the whole frame
+    if fade_alpha and fade_alpha > 0.0:
+        ctx.set_source_rgba(0.0, 0.0, 0.0, float(fade_alpha))
+        ctx.rectangle(0, 0, 1, 1)
+        ctx.fill()
+
     surface.write_to_png(out)
 
 
@@ -218,6 +225,10 @@ def _init_render_worker(
     bg_png_bytes,
     rect_norm,
     bar_len_ratios,
+    total_frames,
+    fade_in_frames,
+    fade_out_frames,
+    fade_easing,
 ):
     global _render_state
     bg_surface = None
@@ -238,6 +249,10 @@ def _init_render_worker(
         "bg_surface": bg_surface,
         "rect_norm": rect_norm,
         "bar_len_ratios": bar_len_ratios,
+        "frames": total_frames,
+        "fade_in_frames": fade_in_frames,
+        "fade_out_frames": fade_out_frames,
+        "fade_easing": fade_easing,
     }
 
 
@@ -258,6 +273,35 @@ def _render_frame(idx):
         denv *= s["smooth"]
         denvs.append(denv)
     out_path = Path(s["output_dir"]) / f"{idx:06d}.png"
+
+    # Compute video fade overlay alpha (0 -> no overlay, 1 -> full black)
+    def _ease_linear(x):
+        return x
+
+    def _ease_elastic_in(x):
+        if x == 0:
+            return 0.0
+        if x == 1:
+            return 1.0
+        c = (2 * math.pi) / 3.0
+        return 1 - pow(2, 10 * (x - 1)) * math.cos((x * 10 - 10.75) * c)
+
+    def _ease(x):
+        if s.get("fade_easing") == "elastic":
+            return _ease_elastic_in(x)
+        return _ease_linear(x)
+
+    fade_alpha = 0.0
+    fi = s.get("fade_in_frames", 0) or 0
+    fo = s.get("fade_out_frames", 0) or 0
+    total = s.get("frames", 0) or 0
+    if fi > 0 and idx < fi:
+        t = max(0.0, min(1.0, idx / float(max(1, fi))))
+        fade_alpha = max(fade_alpha, 1.0 - _ease(t))
+    if fo > 0 and total > 0 and idx >= max(0, total - fo):
+        t = max(0.0, min(1.0, (idx - (total - fo)) / float(max(1, fo))))
+        fade_alpha = max(fade_alpha, _ease(t))
+
     draw_env(
         denvs,
         out_path,
@@ -267,6 +311,7 @@ def _render_frame(idx):
         s["bg_surface"],
         s["rect_norm"],
         s["bar_len_ratios"],
+        fade_alpha=fade_alpha,
     )
     return True
 
@@ -291,6 +336,9 @@ def visualize(
     jobs=None,
     rect=None,
     bar_ratio=(1.0, 1.0),
+    fade_in=0.0,
+    fade_out=0.0,
+    fade_easing="linear",
 ):
     """
     Generate the visualisation for the `audio` file, using a `tmp` folder and saving the final
@@ -340,6 +388,10 @@ def visualize(
     duration = len(wavs[0]) / sr
     frames = int(rate * duration)
     smooth = np.hanning(bars)
+
+    # Compute fade durations in frames
+    fade_in_frames = int(max(0.0, float(fade_in)) * rate) if fade_in else 0
+    fade_out_frames = int(max(0.0, float(fade_out)) * rate) if fade_out else 0
 
     # Prepare background image once and share PNG bytes with workers
     bg_png_bytes = None
@@ -395,6 +447,10 @@ def visualize(
                 bg_png_bytes,
                 rect_norm,
                 bar_ratio,
+                frames,
+                fade_in_frames,
+                fade_out_frames,
+                fade_easing,
             )
             _render_frame(idx)
     else:
@@ -415,6 +471,10 @@ def visualize(
                 bg_png_bytes,
                 rect_norm,
                 bar_ratio,
+                frames,
+                fade_in_frames,
+                fade_out_frames,
+                fade_easing,
             ),
         ) as ex:
             list(
@@ -582,6 +642,25 @@ def main():
         default=(1.0, 1.0),
         help="Length ratios for top and bottom segments, e.g. 1 0.5",
     )
+    parser.add_argument(
+        "--fade-in",
+        type=float,
+        default=0.0,
+        help="Fade-in duration in seconds (video fades from black).",
+    )
+    parser.add_argument(
+        "--fade-out",
+        type=float,
+        default=0.0,
+        help="Fade-out duration in seconds (video fades to black).",
+    )
+    parser.add_argument(
+        "--fade-easing",
+        type=str,
+        choices=["linear", "elastic"],
+        default="linear",
+        help="Fade easing function for video overlay.",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         visualize(
@@ -605,6 +684,9 @@ def main():
             bar_ratio=tuple(args.bar_ratio)
             if args.bar_ratio is not None
             else (1.0, 1.0),
+            fade_in=args.fade_in,
+            fade_out=args.fade_out,
+            fade_easing=args.fade_easing,
         )
 
 
