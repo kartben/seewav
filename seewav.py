@@ -306,7 +306,7 @@ def visualize(
         + audio_cmd
         + [
             "-c:a",
-            "aac",
+            "copy",
             "-vcodec",
             "libx264",
             "-crf",
