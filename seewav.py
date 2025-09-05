@@ -122,7 +122,16 @@ def envelope(wav, window, stride):
     return out
 
 
-def draw_env(envs, out, fg_colors, bg_color, size, bg_surface=None):
+def draw_env(
+    envs,
+    out,
+    fg_colors,
+    bg_color,
+    size,
+    bg_surface=None,
+    rect_norm=None,
+    bar_len_ratios=(1.0, 1.0),
+):
     """
     Internal function, draw a single frame (two frames for stereo) using cairo and save
     it to the `out` file as png. envs is a list of envelopes over channels, each env
@@ -145,12 +154,25 @@ def draw_env(envs, out, fg_colors, bg_color, size, bg_surface=None):
         ctx.rectangle(0, 0, 1, 1)
         ctx.fill()
 
+    # Constrain drawing to the requested rectangle
+    if rect_norm is not None:
+        rx, ry, rw, rh = rect_norm
+        ctx.save()
+        # Clip to rectangle to avoid drawing outside
+        ctx.rectangle(rx, ry, rw, rh)
+        ctx.clip()
+        # Transform normalized drawing space [0,1]^2 into the rectangle
+        ctx.translate(rx, ry)
+        ctx.scale(rw, rh)
+
     K = len(envs)  # Number of waves to draw (waves are stacked vertically)
     T = len(envs[0])  # Numbert of time steps
     pad_ratio = 0.1  # spacing ratio between 2 bars
     width = 1.0 / (T * (1 + 2 * pad_ratio))
     pad = pad_ratio * width
     delta = 2 * pad + width
+
+    top_ratio, bottom_ratio = bar_len_ratios
 
     ctx.set_line_width(width)
     for step in range(T):
@@ -159,13 +181,18 @@ def draw_env(envs, out, fg_colors, bg_color, size, bg_surface=None):
             half /= K  # as we stack K waves vertically
             midrule = (1 + 2 * i) / (2 * K)  # midrule of i-th wave
             ctx.set_source_rgb(*fg_colors[i])
-            ctx.move_to(pad + step * delta, midrule - half)
-            ctx.line_to(pad + step * delta, midrule)
+            # Top segment
+            ctx.move_to(pad + step * delta, midrule)
+            ctx.line_to(pad + step * delta, midrule - top_ratio * half)
             ctx.stroke()
+            # Bottom segment
             ctx.set_source_rgba(*fg_colors[i], 0.8)
             ctx.move_to(pad + step * delta, midrule)
-            ctx.line_to(pad + step * delta, midrule + 0.9 * half)
+            ctx.line_to(pad + step * delta, midrule + bottom_ratio * half)
             ctx.stroke()
+
+    if rect_norm is not None:
+        ctx.restore()
 
     surface.write_to_png(out)
 
@@ -189,6 +216,8 @@ def _init_render_worker(
     output_dir,
     pos_factor,
     bg_png_bytes,
+    rect_norm,
+    bar_len_ratios,
 ):
     global _render_state
     bg_surface = None
@@ -207,6 +236,8 @@ def _init_render_worker(
         "output_dir": output_dir,
         "pos_factor": pos_factor,
         "bg_surface": bg_surface,
+        "rect_norm": rect_norm,
+        "bar_len_ratios": bar_len_ratios,
     }
 
 
@@ -234,6 +265,8 @@ def _render_frame(idx):
         s["bg_color"],
         s["size"],
         s["bg_surface"],
+        s["rect_norm"],
+        s["bar_len_ratios"],
     )
     return True
 
@@ -256,6 +289,8 @@ def visualize(
     stereo=False,
     bg_image=None,
     jobs=None,
+    rect=None,
+    bar_ratio=(1.0, 1.0),
 ):
     """
     Generate the visualisation for the `audio` file, using a `tmp` folder and saving the final
@@ -322,6 +357,23 @@ def visualize(
             raise
 
     pos_factor = (sr / rate) / stride / bars
+
+    # Normalize rect to [0,1] relative coordinates if provided
+    rect_norm = None
+    if rect is not None:
+        try:
+            rx, ry, rw, rh = rect
+        except Exception:
+            fatal("--rect requires four numbers: x y w h")
+            raise
+        if rw <= 0 or rh <= 0:
+            fatal("rect width and height must be positive")
+            raise ValueError("Invalid rect size")
+        W, H = size
+        rect_norm = (rx / float(W), ry / float(H), rw / float(W), rh / float(H))
+        # Clamp to [0,1]
+        rect_norm = tuple(max(0.0, min(1.0, v)) for v in rect_norm)
+
     if jobs is None:
         jobs = os.cpu_count() or 1
 
@@ -341,6 +393,8 @@ def visualize(
                 str(tmp),
                 pos_factor,
                 bg_png_bytes,
+                rect_norm,
+                bar_ratio,
             )
             _render_frame(idx)
     else:
@@ -359,6 +413,8 @@ def visualize(
                 str(tmp),
                 pos_factor,
                 bg_png_bytes,
+                rect_norm,
+                bar_ratio,
             ),
         ) as ex:
             list(
@@ -505,6 +561,21 @@ def main():
         type=Path,
         help="Path to a background image file. If set, bars are drawn over it.",
     )
+    parser.add_argument(
+        "--rect",
+        metavar=("X", "Y", "W", "H"),
+        type=float,
+        nargs=4,
+        help="Rectangle in pixels where waveform is drawn: X Y W H",
+    )
+    parser.add_argument(
+        "--bar-ratio",
+        metavar=("TOP", "BOTTOM"),
+        type=float,
+        nargs=2,
+        default=(1.0, 1.0),
+        help="Length ratios for top and bottom segments, e.g. 1 0.5",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         visualize(
@@ -524,6 +595,10 @@ def main():
             size=(args.width, args.height),
             stereo=args.stereo,
             bg_image=args.bg_image,
+            rect=tuple(args.rect) if args.rect is not None else None,
+            bar_ratio=tuple(args.bar_ratio)
+            if args.bar_ratio is not None
+            else (1.0, 1.0),
         )
 
 

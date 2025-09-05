@@ -23,14 +23,10 @@ pip3 install seewav
 
 
 ```bash
-seewav AUDIO_FILE [OUTPUT_FILE]
-```
-By default, outputs to `out.mp4`. Available options:
-
-```bash
 usage: seewav [-h] [-r RATE] [--stereo] [-c COLOR] [-c2 COLOR2] [--white]
               [-B BARS] [-O OVERSAMPLE] [-T TIME] [-S SPEED] [-W WIDTH]
-              [-H HEIGHT] [-s SEEK] [-d DURATION]
+              [-H HEIGHT] [--rect X Y W H] [--bar-ratio TOP BOTTOM]
+              [-s SEEK] [-d DURATION] [--bg-image BG_IMAGE]
               audio [out]
 
 Generate a nice mp4 animation from an audio file.
@@ -59,7 +55,18 @@ optional arguments:
                         width in pixels of the animation
   -H HEIGHT, --height HEIGHT
                         height in pixels of the animation
+  --rect X Y W H        Rectangle in pixels where waveform is drawn.
+  --bar-ratio TOP BOTTOM
+                        Length ratios for top and bottom bar segments (default 1 1).
   -s SEEK, --seek SEEK  Seek to time in seconds in video.
   -d DURATION, --duration DURATION
                         Duration in seconds from seek time.
+  --bg-image BG_IMAGE   Path to a background image file drawn under bars.
+```
+
+Examples:
+
+```bash
+# Draw waveform in a centered band and make lower bars half as long
+seewav song.mp3 out.mp4 --rect 40 100 400 100 --bar-ratio 1 0.5
 ```
