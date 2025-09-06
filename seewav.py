@@ -184,13 +184,19 @@ def draw_env(
             half = 0.5 * envs[i][step]  # (semi-)height of the bar
             half /= K  # as we stack K waves vertically
             midrule = (1 + 2 * i) / (2 * K)  # midrule of i-th wave
-            ctx.set_source_rgb(*fg_colors[i])
+            col = fg_colors[i]
+            if len(col) == 4:
+                r, g, b, a = col
+            else:
+                r, g, b = col
+                a = 1.0
+            ctx.set_source_rgba(r, g, b, a)
             # Top segment
             ctx.move_to(pad + step * delta, midrule)
             ctx.line_to(pad + step * delta, midrule - top_ratio * half)
             ctx.stroke()
             # Bottom segment
-            ctx.set_source_rgba(*fg_colors[i], 0.6)
+            ctx.set_source_rgba(r, g, b, 0.6 * a)
             ctx.move_to(pad + step * delta, midrule)
             ctx.line_to(pad + step * delta, midrule + bottom_ratio * half)
             ctx.stroke()
@@ -321,15 +327,36 @@ def _render_frame(idx):
         t = (s.get("seek_seconds") or 0.0) + (idx / float(s["rate"]))
         pos = bisect.bisect_right(starts, t) - 1
         active_color = None
+        cmap = s.get("speaker_color_map") or {}
+        # Neutral color with alpha for transitions
+        neutral_color = (1, 1, 1, 0.3)
+
         if 0 <= pos < len(segments):
             seg = segments[pos]
-            # seg = (start, end, speaker_label)
+            # Inside a segment: use its speaker color
             if t < seg[1]:
                 speaker = seg[2]
-                cmap = s.get("speaker_color_map") or {}
                 active_color = cmap.get(speaker)
+            else:
+                # In a gap after the segment at `pos` ended
+                prev_speaker = seg[2]
+                next_idx = pos + 1
+                if next_idx < len(segments):
+                    next_speaker = segments[next_idx][2]
+                    if next_speaker == prev_speaker:
+                        active_color = cmap.get(prev_speaker)
+                    else:
+                        active_color = neutral_color
+                else:
+                    # No upcoming segment: carry forward last speaker
+                    active_color = cmap.get(prev_speaker)
+        else:
+            # Before the first segment: use neutral (unknown/transition)
+            active_color = neutral_color
+
         if active_color is None:
-            active_color = s["fg_colors"][0]
+            base = s["fg_colors"][0]
+            active_color = (base[0], base[1], base[2], 1.0)
         # Apply same color to all waves for this frame
         k = len(s["envs"])
         fg_colors_for_frame = tuple(active_color for _ in range(k))
