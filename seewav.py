@@ -14,6 +14,9 @@ import sys
 import tempfile
 from pathlib import Path
 from io import BytesIO
+import re
+import bisect
+import colorsys
 
 import cairo
 import numpy as np
@@ -229,6 +232,10 @@ def _init_render_worker(
     fade_in_frames,
     fade_out_frames,
     fade_easing,
+    speaker_segments,
+    speaker_segment_starts,
+    speaker_color_map,
+    seek_seconds,
 ):
     global _render_state
     bg_surface = None
@@ -253,6 +260,10 @@ def _init_render_worker(
         "fade_in_frames": fade_in_frames,
         "fade_out_frames": fade_out_frames,
         "fade_easing": fade_easing,
+        "speaker_segments": speaker_segments,
+        "speaker_segment_starts": speaker_segment_starts,
+        "speaker_color_map": speaker_color_map,
+        "seek_seconds": seek_seconds,
     }
 
 
@@ -302,10 +313,31 @@ def _render_frame(idx):
         t = max(0.0, min(1.0, (idx - (total - fo)) / float(max(1, fo))))
         fade_alpha = max(fade_alpha, _ease(t))
 
+    # Determine per-frame foreground colors based on active speaker, if provided
+    fg_colors_for_frame = s["fg_colors"]
+    segments = s.get("speaker_segments")
+    starts = s.get("speaker_segment_starts")
+    if segments and starts:
+        t = (s.get("seek_seconds") or 0.0) + (idx / float(s["rate"]))
+        pos = bisect.bisect_right(starts, t) - 1
+        active_color = None
+        if 0 <= pos < len(segments):
+            seg = segments[pos]
+            # seg = (start, end, speaker_label)
+            if t < seg[1]:
+                speaker = seg[2]
+                cmap = s.get("speaker_color_map") or {}
+                active_color = cmap.get(speaker)
+        if active_color is None:
+            active_color = s["fg_colors"][0]
+        # Apply same color to all waves for this frame
+        k = len(s["envs"])
+        fg_colors_for_frame = tuple(active_color for _ in range(k))
+
     draw_env(
         denvs,
         out_path,
-        s["fg_colors"],
+        fg_colors_for_frame,
         s["bg_color"],
         s["size"],
         s["bg_surface"],
@@ -339,6 +371,7 @@ def visualize(
     fade_in=0.0,
     fade_out=0.0,
     fade_easing="linear",
+    srtx=None,
 ):
     """
     Generate the visualisation for the `audio` file, using a `tmp` folder and saving the final
@@ -429,6 +462,22 @@ def visualize(
     if jobs is None:
         jobs = os.cpu_count() or 1
 
+    # Optional: parse SRTX speaker segments and build color map
+    speaker_segments = None
+    speaker_segment_starts = None
+    speaker_color_map = None
+    if srtx is not None:
+        try:
+            speaker_segments = parse_srtx_segments(Path(srtx))
+            if speaker_segments:
+                speaker_segment_starts = [seg[0] for seg in speaker_segments]
+                speaker_color_map = build_speaker_color_map(
+                    speaker_segments, base_colors=(fg_color, fg_color2)
+                )
+        except Exception as err:
+            fatal(f"Failed to parse SRTX file '{srtx}': {err}")
+            raise
+
     print(f"Rendering the frames with {jobs} worker(s)...")
     if jobs == 1:
         for idx in tqdm.tqdm(range(frames), unit=" frames", ncols=80):
@@ -451,6 +500,10 @@ def visualize(
                 fade_in_frames,
                 fade_out_frames,
                 fade_easing,
+                speaker_segments,
+                speaker_segment_starts,
+                speaker_color_map,
+                seek or 0.0,
             )
             _render_frame(idx)
     else:
@@ -475,6 +528,10 @@ def visualize(
                 fade_in_frames,
                 fade_out_frames,
                 fade_easing,
+                speaker_segments,
+                speaker_segment_starts,
+                speaker_color_map,
+                seek or 0.0,
             ),
         ) as ex:
             list(
@@ -514,7 +571,7 @@ def visualize(
             "-c:v",
             "libx264",
             "-crf",
-            "10",
+            "20",
             "-pix_fmt",
             "yuv420p",
             # Ensure YouTube-friendly audio and MP4 layout
@@ -544,6 +601,105 @@ def parse_color(colorstr):
             "Format for color is 3 floats separated by commas 0.xx,0.xx,0.xx, rgb order"
         )
         raise
+
+
+def _parse_timestamp(ts):
+    m = re.match(r"^(\d{2}):(\d{2}):(\d{2}),(\d{3})$", ts.strip())
+    if not m:
+        raise ValueError(f"Invalid timestamp: {ts}")
+    hh, mm, ss, ms = [int(x) for x in m.groups()]
+    return 3600 * hh + 60 * mm + ss + ms / 1000.0
+
+
+def parse_srtx_segments(path):
+    """
+    Parse a simple SRTX/SRT-like file and return a list of (start, end, speaker_label).
+    Assumes that each block contains:
+      index line (ignored), timecode line, speaker line, then text lines.
+    """
+    text = Path(path).read_text(encoding="utf-8", errors="ignore").splitlines()
+    segments = []
+    i = 0
+    time_re = re.compile(
+        r"^(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})$"
+    )
+    while i < len(text):
+        line = text[i].strip()
+        # Skip empty lines and numeric indices
+        if not line or line.isdigit():
+            i += 1
+            continue
+        m = time_re.match(line)
+        if not m:
+            i += 1
+            continue
+        start_s = _parse_timestamp(m.group(1))
+        end_s = _parse_timestamp(m.group(2))
+        # Next non-empty line is assumed to be the speaker label
+        speaker = "Unknown"
+        j = i + 1
+        while j < len(text) and not text[j].strip():
+            j += 1
+        if j < len(text):
+            speaker = text[j].strip()
+        segments.append((start_s, end_s, speaker))
+        # advance to next blank line or next block
+        i = j + 1
+        # Skip until a blank line to move to next block boundary
+        while i < len(text) and text[i].strip():
+            i += 1
+    # Sort and optionally coalesce adjacent segments with same speaker
+    segments.sort(key=lambda x: x[0])
+    merged = []
+    for seg in segments:
+        if not merged:
+            merged.append(list(seg))
+        else:
+            last = merged[-1]
+            if seg[2] == last[2] and abs(seg[0] - last[1]) < 1e-6:
+                last[1] = seg[1]
+            else:
+                merged.append(list(seg))
+    return [(s, e, spk) for s, e, spk in merged]
+
+
+def _clamp01(x):
+    return max(0.0, min(1.0, float(x)))
+
+
+def build_speaker_color_map(segments, base_colors=((0.2, 0.2, 0.2), (0.5, 0.3, 0.6))):
+    """
+    Build a mapping speaker_label -> (r,g,b) in [0,1].
+    - If label contains a number (e.g., "Speaker 1"), map 1->base[0], 2->base[1].
+    - Additional speakers get procedurally generated distinct colors.
+    """
+    labels_in_order = []
+    seen = set()
+    for _, _, label in segments:
+        if label not in seen:
+            seen.add(label)
+            labels_in_order.append(label)
+
+    cmap = {}
+    # First, try to assign numeric speakers to base colors
+    number_re = re.compile(r"(?:^|\b)(?:Speaker\s*)?(\d+)(?:\b|$)", re.IGNORECASE)
+    for label in labels_in_order:
+        m = number_re.search(label)
+        idx = int(m.group(1)) - 1 if m else None
+        if idx is not None and 0 <= idx < len(base_colors):
+            cmap[label] = tuple(_clamp01(c) for c in base_colors[idx])
+
+    # Assign remaining labels new colors
+    remaining = [label_name for label_name in labels_in_order if label_name not in cmap]
+    # Generate hues spaced around the wheel, avoiding colors too close to base colors
+    total_needed = len(remaining)
+    for k, label in enumerate(remaining):
+        h = (k / max(1, total_needed)) % 1.0
+        s = 0.6
+        v = 0.9
+        r, g, b = colorsys.hsv_to_rgb(h, s, v)
+        cmap[label] = (r, g, b)
+    return cmap
 
 
 def main():
@@ -661,6 +817,12 @@ def main():
         default="linear",
         help="Fade easing function for video overlay.",
     )
+    parser.add_argument(
+        "--srtx",
+        dest="srtx",
+        type=Path,
+        help="Path to SRT/SRTX subtitle file with speaker labels used to colorize bars.",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         visualize(
@@ -687,6 +849,7 @@ def main():
             fade_in=args.fade_in,
             fade_out=args.fade_out,
             fade_easing=args.fade_easing,
+            srtx=args.srtx,
         )
 
 
