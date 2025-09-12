@@ -135,6 +135,8 @@ def draw_env(
     rect_norm=None,
     bar_len_ratios=(1.0, 1.0),
     fade_alpha=0.0,
+    circular=False,
+    circular_params=None,
 ):
     """
     Internal function, draw a single frame (two frames for stereo) using cairo and save
@@ -170,7 +172,7 @@ def draw_env(
         ctx.scale(rw, rh)
 
     K = len(envs)  # Number of waves to draw (waves are stacked vertically)
-    T = len(envs[0])  # Numbert of time steps
+    T = len(envs[0])  # Number of time steps
     pad_ratio = 0.1  # spacing ratio between 2 bars
     width = 1.0 / (T * (1 + 2 * pad_ratio))
     pad = pad_ratio * width
@@ -178,28 +180,85 @@ def draw_env(
 
     top_ratio, bottom_ratio = bar_len_ratios
 
-    ctx.set_line_width(width)
-    for step in range(T):
-        for i in range(K):
-            half = 0.5 * envs[i][step]  # (semi-)height of the bar
-            half /= K  # as we stack K waves vertically
-            midrule = (1 + 2 * i) / (2 * K)  # midrule of i-th wave
-            col = fg_colors[i]
-            if len(col) == 4:
-                r, g, b, a = col
-            else:
-                r, g, b = col
-                a = 1.0
-            ctx.set_source_rgba(r, g, b, a)
-            # Top segment
-            ctx.move_to(pad + step * delta, midrule)
-            ctx.line_to(pad + step * delta, midrule - top_ratio * half)
-            ctx.stroke()
-            # Bottom segment
-            ctx.set_source_rgba(r, g, b, 0.6 * a)
-            ctx.move_to(pad + step * delta, midrule)
-            ctx.line_to(pad + step * delta, midrule + bottom_ratio * half)
-            ctx.stroke()
+    if not circular:
+        ctx.set_line_width(width)
+        for step in range(T):
+            for i in range(K):
+                half = 0.5 * envs[i][step]  # (semi-)height of the bar
+                half /= K  # as we stack K waves vertically
+                midrule = (1 + 2 * i) / (2 * K)  # midrule of i-th wave
+                col = fg_colors[i]
+                if len(col) == 4:
+                    r, g, b, a = col
+                else:
+                    r, g, b = col
+                    a = 1.0
+                ctx.set_source_rgba(r, g, b, a)
+                # Top segment
+                ctx.move_to(pad + step * delta, midrule)
+                ctx.line_to(pad + step * delta, midrule - top_ratio * half)
+                ctx.stroke()
+                # Bottom segment
+                ctx.set_source_rgba(r, g, b, 0.6 * a)
+                ctx.move_to(pad + step * delta, midrule)
+                ctx.line_to(pad + step * delta, midrule + bottom_ratio * half)
+                ctx.stroke()
+    else:
+        # Circular (radial) layout
+        # Center/radius parameters. Values are in normalized coordinates (0..1)
+        cx, cy = 0.5, 0.5
+        base_radius = 0.33
+        amp_span = 0.05  # how far bars can extend inward/outward in total
+        if isinstance(circular_params, dict):
+            cx = float(circular_params.get("cx", cx))
+            cy = float(circular_params.get("cy", cy))
+            base_radius = float(circular_params.get("radius", base_radius))
+            amp_span = float(circular_params.get("amp_span", amp_span))
+        ring_thickness = amp_span / max(1, K)
+        # Compensate for anisotropic scaling (width != height or non-square rect)
+        # so that circles remain circles AND strokes have uniform thickness.
+        scale_x_px = float(size[0]) * (rect_norm[2] if rect_norm is not None else 1.0)
+        scale_y_px = float(size[1]) * (rect_norm[3] if rect_norm is not None else 1.0)
+        aspect_comp = scale_x_px / max(1e-12, scale_y_px)
+        # Temporarily rescale Y so user-space becomes isotropic for strokes
+        ctx.save()
+        ctx.scale(1.0, aspect_comp)
+        # Line width comparable to linear width for visual density
+        ctx.set_line_width(width)
+        for step in range(T):
+            # Start angle at -90 degrees (top) and go clockwise
+            theta = -0.5 * math.pi + (2.0 * math.pi) * (step / float(T))
+            ct = math.cos(theta)
+            st = math.sin(theta)
+            for i in range(K):
+                half = 0.5 * envs[i][step]
+                half /= K
+                # Distribute channels around the configured base radius
+                base_r_i = base_radius + (i - 0.5 * (K - 1)) * ring_thickness
+                col = fg_colors[i]
+                if len(col) == 4:
+                    r, g, b, a = col
+                else:
+                    r, g, b = col
+                    a = 1.0
+                # Outward segment
+                out_len = top_ratio * half * amp_span
+                r0 = base_r_i
+                r1 = base_r_i + out_len
+                ctx.set_source_rgba(r, g, b, a)
+                ctx.move_to(cx + r0 * ct, cy + r0 * st)
+                ctx.line_to(cx + r1 * ct, cy + r1 * st)
+                ctx.stroke()
+                # Inward segment
+                in_len = bottom_ratio * half * amp_span
+                r0b = base_r_i
+                r1b = base_r_i - in_len
+                ctx.set_source_rgba(r, g, b, 0.6 * a)
+                ctx.move_to(cx + r0b * ct, cy + r0b * st)
+                ctx.line_to(cx + r1b * ct, cy + r1b * st)
+                ctx.stroke()
+        # Restore original transform (re-apply prior anisotropic scaling)
+        ctx.restore()
 
     if rect_norm is not None:
         ctx.restore()
@@ -242,6 +301,9 @@ def _init_render_worker(
     speaker_segment_starts,
     speaker_color_map,
     seek_seconds,
+    circular,
+    speaker_layout_map,
+    default_circular_params,
 ):
     global _render_state
     bg_surface = None
@@ -270,6 +332,9 @@ def _init_render_worker(
         "speaker_segment_starts": speaker_segment_starts,
         "speaker_color_map": speaker_color_map,
         "seek_seconds": seek_seconds,
+        "circular": circular,
+        "speaker_layout_map": speaker_layout_map,
+        "default_circular_params": default_circular_params,
     }
 
 
@@ -321,15 +386,18 @@ def _render_frame(idx):
 
     # Determine per-frame foreground colors based on active speaker, if provided
     fg_colors_for_frame = s["fg_colors"]
+    circular_params_for_frame = s.get("default_circular_params")
     segments = s.get("speaker_segments")
     starts = s.get("speaker_segment_starts")
     if segments and starts:
         t = (s.get("seek_seconds") or 0.0) + (idx / float(s["rate"]))
         pos = bisect.bisect_right(starts, t) - 1
         active_color = None
+        active_layout = None
         cmap = s.get("speaker_color_map") or {}
+        lmap = s.get("speaker_layout_map") or {}
         # Neutral color with alpha for transitions
-        neutral_color = (1, 1, 1, 0.3)
+        neutral_color = (1, 1, 1, 0.0)
 
         if 0 <= pos < len(segments):
             seg = segments[pos]
@@ -337,6 +405,7 @@ def _render_frame(idx):
             if t < seg[1]:
                 speaker = seg[2]
                 active_color = cmap.get(speaker)
+                active_layout = lmap.get(speaker)
             else:
                 # In a gap after the segment at `pos` ended
                 prev_speaker = seg[2]
@@ -345,11 +414,13 @@ def _render_frame(idx):
                     next_speaker = segments[next_idx][2]
                     if next_speaker == prev_speaker:
                         active_color = cmap.get(prev_speaker)
+                        active_layout = lmap.get(prev_speaker)
                     else:
                         active_color = neutral_color
                 else:
                     # No upcoming segment: carry forward last speaker
                     active_color = cmap.get(prev_speaker)
+                    active_layout = lmap.get(prev_speaker)
         else:
             # Before the first segment: use neutral (unknown/transition)
             active_color = neutral_color
@@ -357,6 +428,8 @@ def _render_frame(idx):
         if active_color is None:
             base = s["fg_colors"][0]
             active_color = (base[0], base[1], base[2], 1.0)
+        if active_layout is not None:
+            circular_params_for_frame = active_layout
         # Apply same color to all waves for this frame
         k = len(s["envs"])
         fg_colors_for_frame = tuple(active_color for _ in range(k))
@@ -371,6 +444,8 @@ def _render_frame(idx):
         s["rect_norm"],
         s["bar_len_ratios"],
         fade_alpha=fade_alpha,
+        circular=s.get("circular", False),
+        circular_params=circular_params_for_frame,
     )
     return True
 
@@ -395,10 +470,16 @@ def visualize(
     jobs=None,
     rect=None,
     bar_ratio=(1.0, 1.0),
+    inward=None,
+    outward=None,
     fade_in=0.0,
     fade_out=0.0,
     fade_easing="linear",
     srtx=None,
+    circular=False,
+    circular_center=None,
+    circular_amp_span=0.05,
+    speaker_centers=None,
 ):
     """
     Generate the visualisation for the `audio` file, using a `tmp` folder and saving the final
@@ -470,6 +551,12 @@ def visualize(
 
     pos_factor = (sr / rate) / stride / bars
 
+    # Allow direct inward/outward control to override bar_ratio
+    if inward is not None or outward is not None:
+        top = float(outward) if outward is not None else float(bar_ratio[0])
+        bottom = float(inward) if inward is not None else float(bar_ratio[1])
+        bar_ratio = (top, bottom)
+
     # Normalize rect to [0,1] relative coordinates if provided
     rect_norm = None
     if rect is not None:
@@ -505,6 +592,58 @@ def visualize(
             fatal(f"Failed to parse SRTX file '{srtx}': {err}")
             raise
 
+    # Prepare circular speaker layout map (normalized)
+    default_circular_params = None
+    speaker_layout_map = None
+    if circular:
+        W, H = size
+        # Normalize rect origin if drawing inside a sub-rectangle
+        rx = ry = 0.0
+        rw = rh = 1.0
+        if rect_norm is not None:
+            rx, ry, rw, rh = rect_norm
+
+        def _norm_xy(x_px, y_px):
+            return (
+                rx + (float(x_px) / float(W)) * rw,
+                ry + (float(y_px) / float(H)) * rh,
+            )
+
+        if circular_center is not None:
+            try:
+                cx_px, cy_px, radius_px = circular_center
+                cx_n, cy_n = _norm_xy(cx_px, cy_px)
+                # Radius: use min dimension for normalization and scale by rect
+                r_n = (float(radius_px) / float(min(W, H))) * min(rw, rh)
+                default_circular_params = {
+                    "cx": cx_n,
+                    "cy": cy_n,
+                    "radius": r_n,
+                    "amp_span": float(circular_amp_span),
+                }
+            except Exception:
+                fatal("--circular-center requires three numbers: X Y R (pixels)")
+                raise
+        else:
+            default_circular_params = {
+                "cx": rx + 0.5 * rw,
+                "cy": ry + 0.5 * rh,
+                "radius": 0.33 * min(rw, rh),
+                "amp_span": float(circular_amp_span),
+            }
+
+        if speaker_centers:
+            speaker_layout_map = {}
+            for label, (sx, sy, sr) in speaker_centers.items():
+                cx_n, cy_n = _norm_xy(sx, sy)
+                r_n = (float(sr) / float(min(W, H))) * min(rw, rh)
+                speaker_layout_map[label] = {
+                    "cx": cx_n,
+                    "cy": cy_n,
+                    "radius": r_n,
+                    "amp_span": float(circular_amp_span),
+                }
+
     print(f"Rendering the frames with {jobs} worker(s)...")
     if jobs == 1:
         for idx in tqdm.tqdm(range(frames), unit=" frames", ncols=80):
@@ -531,6 +670,9 @@ def visualize(
                 speaker_segment_starts,
                 speaker_color_map,
                 seek or 0.0,
+                circular,
+                speaker_layout_map,
+                default_circular_params,
             )
             _render_frame(idx)
     else:
@@ -559,6 +701,9 @@ def visualize(
                 speaker_segment_starts,
                 speaker_color_map,
                 seek or 0.0,
+                circular,
+                speaker_layout_map,
+                default_circular_params,
             ),
         ) as ex:
             list(
@@ -826,6 +971,16 @@ def main():
         help="Length ratios for top and bottom segments, e.g. 1 0.5",
     )
     parser.add_argument(
+        "--inward",
+        type=float,
+        help="Override inward segment ratio (BOTTOM).",
+    )
+    parser.add_argument(
+        "--outward",
+        type=float,
+        help="Override outward segment ratio (TOP).",
+    )
+    parser.add_argument(
         "--fade-in",
         type=float,
         default=0.0,
@@ -850,6 +1005,31 @@ def main():
         type=Path,
         help="Path to SRT/SRTX subtitle file with speaker labels used to colorize bars.",
     )
+    parser.add_argument(
+        "--circular",
+        action="store_true",
+        help="Draw bars in a circular (radial) layout instead of linear.",
+    )
+    parser.add_argument(
+        "--circular-center",
+        metavar=("X", "Y", "RADIUS"),
+        type=float,
+        nargs=3,
+        help="Default circular center and radius (pixels).",
+    )
+    parser.add_argument(
+        "--circular-amp-span",
+        type=float,
+        default=0.30,
+        help="Amplitude span for circular bars, as a fraction of min(width,height).",
+    )
+    parser.add_argument(
+        "--speaker-center",
+        metavar=("LABEL", "X", "Y", "RADIUS"),
+        nargs=4,
+        action="append",
+        help="Map a speaker LABEL to a circular center X Y and RADIUS (pixels).",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         visualize(
@@ -873,10 +1053,23 @@ def main():
             bar_ratio=tuple(args.bar_ratio)
             if args.bar_ratio is not None
             else (1.0, 1.0),
+            inward=args.inward,
+            outward=args.outward,
             fade_in=args.fade_in,
             fade_out=args.fade_out,
             fade_easing=args.fade_easing,
             srtx=args.srtx,
+            circular=bool(args.circular),
+            circular_center=tuple(args.circular_center)
+            if args.circular_center
+            else None,
+            circular_amp_span=float(args.circular_amp_span),
+            speaker_centers={
+                str(lbl): (float(x), float(y), float(r))
+                for (lbl, x, y, r) in (args.speaker_center or [])
+            }
+            if args.speaker_center
+            else None,
         )
 
 
