@@ -2,3 +2,5 @@ numpy
 pycairo
 tqdm
 Pillow
+# Optional: GPU acceleration (install cupy-cuda11x or cupy-cuda12x for NVIDIA GPUs, or cupy for other platforms)
+# cupy

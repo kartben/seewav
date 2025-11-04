@@ -25,6 +25,19 @@ from PIL import Image, ImageOps
 import os
 from concurrent.futures import ProcessPoolExecutor
 
+# Try to import CuPy for GPU acceleration, fallback to NumPy if not available
+try:
+    import cupy as cp
+    from cupyx.scipy import signal as cusignal
+
+    _has_gpu = True
+    _xp = cp  # Use CuPy as the array module
+except ImportError:
+    _has_gpu = False
+    _xp = np  # Fallback to NumPy
+    cp = None
+    cusignal = None
+
 _is_main = False
 
 
@@ -100,28 +113,51 @@ def read_audio(audio, seek=None, duration=None):
 
     proc = sp.run(command, check=True, capture_output=True)
     wav = np.frombuffer(proc.stdout, dtype=np.float32)
-    return wav.reshape(-1, channels).T, samplerate
+    # Move to GPU if available
+    if _has_gpu:
+        wav = cp.asarray(wav)
+    wav = wav.reshape(-1, channels).T
+    return wav, samplerate
 
 
 def sigmoid(x):
-    return 1 / (1 + np.exp(-x))
+    """Sigmoid function, works with both NumPy and CuPy arrays."""
+    return 1 / (1 + _xp.exp(-x))
 
 
 def envelope(wav, window, stride):
     """
     Extract the envelope of the waveform `wav` (float[samples]), using average pooling
-    with `window` samples and the given `stride`.
+    with `window` samples and the given `stride`. GPU-accelerated if available.
     """
+    # Move to GPU if available
+    if _has_gpu and not isinstance(wav, cp.ndarray):
+        wav_gpu = cp.asarray(wav)
+    elif _has_gpu:
+        wav_gpu = wav
+    else:
+        wav_gpu = wav
+
     # Vectorized average pooling using convolution and striding
-    padded = np.pad(wav, window // 2)
-    positive = np.maximum(padded, 0.0)
-    kernel = np.ones(window, dtype=positive.dtype) / float(window)
-    averaged = np.convolve(positive, kernel, mode="valid")
+    padded = _xp.pad(wav_gpu, window // 2)
+    positive = _xp.maximum(padded, 0.0)
+    kernel = _xp.ones(window, dtype=positive.dtype) / float(window)
+
+    # Use GPU-accelerated convolution if available, otherwise fallback to NumPy
+    if _has_gpu:
+        # Use CuPy's scipy.signal.convolve for GPU-accelerated convolution
+        averaged = cusignal.convolve(positive, kernel, mode="valid")
+    else:
+        averaged = np.convolve(positive, kernel, mode="valid")
+
     # Match the original number of steps produced by the Python loop
     total_steps = (len(padded) - window) // stride
     averaged = averaged[: total_steps * stride : stride]
     # Apply compressor
     out = 1.9 * (sigmoid(2.5 * averaged) - 0.5)
+    # Convert back to NumPy if needed (for compatibility with Cairo)
+    if _has_gpu:
+        out = cp.asnumpy(out)
     return out
 
 
@@ -349,10 +385,13 @@ def _render_frame(idx):
         env2 = env[(off + 1) * s["bars"] : (off + 2) * s["bars"]]
         # we want loud parts to be updated faster
         maxvol = math.log10(1e-4 + float(env2.max())) * 10
-        speedup = np.clip(interpole(-6, 0.5, 0, 2, maxvol), 0.5, 2)
+        speedup = _xp.clip(interpole(-6, 0.5, 0, 2, maxvol), 0.5, 2)
         w = sigmoid(s["speed"] * speedup * (loc - 0.5))
         denv = (1 - w) * env1 + w * env2
         denv *= s["smooth"]
+        # Convert to NumPy if needed (for compatibility with Cairo)
+        if _has_gpu and isinstance(denv, cp.ndarray):
+            denv = cp.asnumpy(denv)
         denvs.append(denv)
     out_path = Path(s["output_dir"]) / f"{idx:06d}.png"
 
@@ -516,6 +555,9 @@ def visualize(
 
     for i, wav in enumerate(wavs):
         wavs[i] = wav / wav.std()
+        # Convert to NumPy if GPU was used (for envelope function compatibility)
+        if _has_gpu and isinstance(wavs[i], cp.ndarray):
+            wavs[i] = cp.asnumpy(wavs[i])
 
     window = int(sr * time / bars)
     stride = int(window / oversample)
@@ -528,7 +570,10 @@ def visualize(
 
     duration = len(wavs[0]) / sr
     frames = int(rate * duration)
-    smooth = np.hanning(bars)
+    smooth = _xp.hanning(bars)
+    # Convert to NumPy for compatibility (will be used in _render_frame)
+    if _has_gpu:
+        smooth = cp.asnumpy(smooth)
 
     # Compute fade durations in frames
     fade_in_frames = int(max(0.0, float(fade_in)) * rate) if fade_in else 0
@@ -644,6 +689,10 @@ def visualize(
                     "amp_span": float(circular_amp_span),
                 }
 
+    if _has_gpu:
+        print("GPU acceleration enabled (CuPy)")
+    else:
+        print("GPU acceleration not available (falling back to CPU)")
     print(f"Rendering the frames with {jobs} worker(s)...")
     if jobs == 1:
         for idx in tqdm.tqdm(range(frames), unit=" frames", ncols=80):
@@ -722,6 +771,106 @@ def visualize(
     if duration is not None:
         audio_cmd += ["-t", str(duration)]
     print("Encoding the animation video... ")
+    # Detect GPU-accelerated encoding support (check once)
+    video_codec = "libx264"  # Default CPU encoder
+    gpu_encoder = None
+
+    try:
+        proc = sp.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            encoders_output = proc.stdout
+            # Check for NVIDIA NVENC (CUDA) - highest priority
+            if "h264_nvenc" in encoders_output:
+                video_codec = "h264_nvenc"
+                gpu_encoder = "NVENC"
+            elif "hevc_nvenc" in encoders_output:
+                video_codec = "hevc_nvenc"
+                gpu_encoder = "NVENC"
+            # Check for macOS VideoToolbox (if NVENC not available)
+            elif "h264_videotoolbox" in encoders_output:
+                video_codec = "h264_videotoolbox"
+                gpu_encoder = "VideoToolbox"
+            # Check for Intel Quick Sync (if others not available)
+            elif "h264_qsv" in encoders_output:
+                video_codec = "h264_qsv"
+                gpu_encoder = "Quick Sync"
+    except (sp.TimeoutExpired, FileNotFoundError):
+        pass
+
+    if gpu_encoder:
+        print(f"Using GPU-accelerated encoding: {gpu_encoder} ({video_codec})")
+    else:
+        print("Using CPU encoding (libx264)")
+
+    # Build encoding command
+    encoding_args = [
+        "-c:v",
+        video_codec,
+    ]
+
+    # Add encoder-specific parameters
+    if video_codec == "h264_nvenc":
+        encoding_args.extend(
+            [
+                "-preset",
+                "p4",  # Fast preset
+                "-rc",
+                "vbr",
+                "-cq",
+                "20",
+                "-b:v",
+                "0",  # Let VBR handle bitrate
+            ]
+        )
+    elif video_codec == "h264_videotoolbox":
+        encoding_args.extend(
+            [
+                "-allow_sw",
+                "1",
+                "-b:v",
+                "8000k",
+                "-realtime",
+                "1",
+            ]
+        )
+    elif video_codec == "h264_qsv":
+        encoding_args.extend(
+            [
+                "-preset",
+                "fast",
+                "-global_quality",
+                "20",
+            ]
+        )
+    else:  # libx264
+        encoding_args.extend(
+            [
+                "-crf",
+                "20",
+            ]
+        )
+
+    encoding_args.extend(
+        [
+            "-pix_fmt",
+            "yuv420p",
+            # Ensure YouTube-friendly audio and MP4 layout
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            out.resolve(),
+        ]
+    )
+
     # https://hamelot.io/visualization/using-ffmpeg-to-convert-a-set-of-images-into-a-video/
     sp.run(
         [
@@ -739,23 +888,7 @@ def visualize(
             "%06d.png",
         ]
         + audio_cmd
-        + [
-            "-c:v",
-            "libx264",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            # Ensure YouTube-friendly audio and MP4 layout
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-shortest",
-            "-movflags",
-            "+faststart",
-            out.resolve(),
-        ],
+        + encoding_args,
         check=True,
         cwd=tmp,
     )
