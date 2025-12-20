@@ -870,14 +870,13 @@ public:
     }
 };
 
-// OPTIMIZED: Bounded ordered frame buffer to prevent memory bloat
+// OPTIMIZED: Bounded ordered frame buffer with proper synchronization
 class OrderedFrameBuffer {
     std::map<int, FrameData> buffer;
     std::mutex mtx;
-    std::condition_variable cv_producer;  // Signals producers when space available
-    std::condition_variable cv_consumer;  // Signals consumer when frame ready
+    std::condition_variable cv;
     int next_frame = 0;
-    const size_t max_buffer_size;  // Maximum frames to buffer ahead
+    const size_t max_buffer_size;
 
 public:
     OrderedFrameBuffer(size_t max_size = 64) : max_buffer_size(max_size) {}
@@ -885,29 +884,25 @@ public:
     void add_frame(FrameData&& frame) {
         std::unique_lock<std::mutex> lock(mtx);
         // Wait if buffer is too far ahead (backpressure)
-        cv_producer.wait(lock, [&]() {
+        cv.wait(lock, [&]() {
             return buffer.size() < max_buffer_size;
         });
         buffer[frame.index] = std::move(frame);
-        cv_consumer.notify_one();
+        cv.notify_all();  // Wake up consumer and potentially other producers
     }
 
-    std::optional<FrameData> get_next_frame() {
+    // Atomic wait-and-get: waits for the next frame and returns it
+    FrameData wait_and_get_next() {
         std::unique_lock<std::mutex> lock(mtx);
+        cv.wait(lock, [&]() {
+            return buffer.find(next_frame) != buffer.end();
+        });
         auto it = buffer.find(next_frame);
-        if (it != buffer.end()) {
-            FrameData result = std::move(it->second);
-            buffer.erase(it);
-            ++next_frame;
-            cv_producer.notify_all();  // Signal producers that space is available
-            return result;
-        }
-        return std::nullopt;
-    }
-
-    void wait_for_frame(int frame_idx) {
-        std::unique_lock<std::mutex> lock(mtx);
-        cv_consumer.wait(lock, [&]() { return buffer.find(frame_idx) != buffer.end(); });
+        FrameData result = std::move(it->second);
+        buffer.erase(it);
+        ++next_frame;
+        cv.notify_all();  // Signal producers that space is available
+        return result;
     }
 };
 
@@ -1158,48 +1153,46 @@ void visualize(
     }
 
     ProgressBar progress(frames);
-    OrderedFrameBuffer frame_buffer;
-    std::atomic<int> rendered_count{0};
-    std::atomic<bool> render_done{false};
 
-    // Writer thread: writes frames to FFmpeg in order
-    std::thread writer_thread([&]() {
-        int frames_written = 0;
-        while (frames_written < frames) {
-            frame_buffer.wait_for_frame(frames_written);
-            auto frame_opt = frame_buffer.get_next_frame();
-            if (frame_opt) {
-                fwrite(frame_opt->pixels.data(), 1, frame_opt->pixels.size(), ffmpeg_pipe);
-                ++frames_written;
-                progress.update();
-            }
+    // Simple batch-based parallel rendering
+    const int batch_size = jobs * 4;  // Process 4 frames per worker per batch
+    std::vector<FrameData> batch_frames(batch_size);
+
+    for (int batch_start = 0; batch_start < frames; batch_start += batch_size) {
+        int batch_end = std::min(batch_start + batch_size, frames);
+        int batch_count = batch_end - batch_start;
+
+        // Resize batch if needed
+        if (batch_count != static_cast<int>(batch_frames.size())) {
+            batch_frames.resize(batch_count);
         }
-    });
 
-    // Render frames in parallel
-    std::vector<std::thread> workers;
-    std::atomic<int> next_frame{0};
+        // Render batch in parallel
+        std::vector<std::thread> workers;
+        std::atomic<int> next_idx{0};
 
-    for (int w = 0; w < jobs; ++w) {
-        workers.emplace_back([&]() {
-            while (true) {
-                int idx = next_frame.fetch_add(1);
-                if (idx >= frames) break;
-                auto frame = render_frame_raw(idx, state);
-                frame_buffer.add_frame(std::move(frame));
-                ++rendered_count;
-            }
-        });
+        for (int w = 0; w < jobs; ++w) {
+            workers.emplace_back([&, batch_start]() {
+                while (true) {
+                    int local_idx = next_idx.fetch_add(1);
+                    if (local_idx >= batch_count) break;
+                    int global_idx = batch_start + local_idx;
+                    batch_frames[local_idx] = render_frame_raw(global_idx, state);
+                }
+            });
+        }
+
+        for (auto& w : workers) {
+            w.join();
+        }
+
+        // Write batch to FFmpeg in order
+        for (int i = 0; i < batch_count; ++i) {
+            fwrite(batch_frames[i].pixels.data(), 1, batch_frames[i].pixels.size(), ffmpeg_pipe);
+            progress.update();
+        }
     }
 
-    // Wait for all workers
-    for (auto& w : workers) {
-        w.join();
-    }
-    render_done = true;
-
-    // Wait for writer to finish
-    writer_thread.join();
     progress.finish();
 
     pclose(ffmpeg_pipe);
