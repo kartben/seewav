@@ -7,14 +7,23 @@
  *
  * OPTIMIZATIONS:
  * - Raw frame data piped directly to FFmpeg (no PNG encoding/disk I/O)
- * - Parallel rendering with ordered frame buffer
+ * - Rendering and encoding run concurrently: a persistent worker pool feeds an
+ *   ordered sink that a dedicated writer thread drains into FFmpeg's stdin
+ * - Zero-copy frames: workers draw into a recycled pool of Cairo surfaces and
+ *   the writer pipes those surfaces out directly, so no frame is ever
+ *   allocated, cleared or copied
+ * - Opaque RGB24 surfaces piped as bgr0, skipping alpha bookkeeping in both
+ *   Cairo and swscale
+ * - Parallel envelope extraction, binary-searched speaker lookup
  * - Native PNG loading for background images
  */
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +33,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -193,10 +203,44 @@ struct SpeakerSegment {
     std::string speaker;
 };
 
-// Frame data for piping
-struct FrameData {
-    int index;
-    std::vector<unsigned char> pixels;  // BGRA format
+// A reusable rendering slot: one Cairo surface plus the scratch buffers a
+// frame needs. Slots are created once and recycled between the render workers
+// and the writer thread, so the per-frame cost of allocating, zeroing and
+// copying a full frame buffer disappears entirely.
+struct RenderSlot {
+    cairo_surface_t* surface = nullptr;
+    cairo_t* ctx = nullptr;
+    unsigned char* pixels = nullptr;  // owned by `surface`, BGRX (bgr0)
+    int stride = 0;
+    int width = 0, height = 0;
+    int index = -1;  // frame currently held by this slot
+
+    // Per-frame scratch, sized once and then reused.
+    std::vector<std::vector<float>> denvs;
+    std::vector<Color> fg_colors;
+
+    void init(int w, int h) {
+        width = w;
+        height = h;
+        surface = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w, h);
+        ctx = cairo_create(surface);
+        pixels = cairo_image_surface_get_data(surface);
+        stride = cairo_image_surface_get_stride(surface);
+    }
+
+    // Cairo state is sticky across frames now that the context is reused, so
+    // every frame starts by winding it back to the base transform.
+    void begin_frame() {
+        cairo_reset_clip(ctx);
+        cairo_new_path(ctx);
+        cairo_identity_matrix(ctx);
+        cairo_scale(ctx, width, height);
+    }
+
+    ~RenderSlot() {
+        if (ctx) cairo_destroy(ctx);
+        if (surface) cairo_surface_destroy(surface);
+    }
 };
 
 // Global state for rendering
@@ -211,13 +255,15 @@ struct RenderState {
     int width, height;
     double pos_factor;
     cairo_surface_t* bg_surface = nullptr;
+    bool bg_needs_clear = false;  // only true for a background image with alpha
     std::optional<std::array<double, 4>> rect_norm;
     std::pair<double, double> bar_len_ratios;
     int total_frames;
     int fade_in_frames;
     int fade_out_frames;
-    std::string fade_easing;
+    bool fade_elastic = false;
     std::vector<SpeakerSegment> speaker_segments;
+    std::vector<double> speaker_segment_starts;  // parallel to speaker_segments
     std::map<std::string, Color> speaker_color_map;
     std::map<std::string, CircularParams> speaker_layout_map;
     double seek_seconds;
@@ -337,31 +383,52 @@ inline double sigmoid(double x) {
     return 1.0 / (1.0 + std::exp(-x));
 }
 
+// Split [0, count) into contiguous chunks and run them on `jobs` threads.
+template <typename Fn>
+void parallel_for(int count, int jobs, Fn&& body) {
+    if (count <= 0) return;
+    jobs = std::clamp(jobs, 1, count);
+    if (jobs == 1) {
+        body(0, count);
+        return;
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(jobs);
+    int per = (count + jobs - 1) / jobs;
+    for (int lo = 0; lo < count; lo += per) {
+        int hi = std::min(lo + per, count);
+        threads.emplace_back([&body, lo, hi]() { body(lo, hi); });
+    }
+    for (auto& t : threads) t.join();
+}
+
 // Extract envelope
-std::vector<float> envelope(const std::vector<float>& wav, int window, int stride) {
+std::vector<float> envelope(const std::vector<float>& wav, int window, int stride, int jobs) {
     std::vector<float> padded(window / 2, 0.0f);
     padded.insert(padded.end(), wav.begin(), wav.end());
     padded.resize(padded.size() + window / 2, 0.0f);
 
-    std::vector<float> positive(padded.size());
-    for (size_t i = 0; i < padded.size(); ++i) {
-        positive[i] = std::max(0.0f, padded[i]);
-    }
+    // Clamp in place; the separate `positive` copy was a whole extra pass over
+    // the audio for no reason.
+    for (auto& v : padded) v = std::max(0.0f, v);
 
+    if (padded.size() < static_cast<size_t>(window) || stride <= 0) return {};
     int total_steps = static_cast<int>((padded.size() - window) / stride);
-    std::vector<float> result;
-    result.reserve(total_steps);
+    std::vector<float> result(std::max(0, total_steps));
 
-    for (int step = 0; step < total_steps; ++step) {
-        int start = step * stride;
-        float sum = 0.0f;
-        for (int j = 0; j < window; ++j) {
-            sum += positive[start + j];
+    // Every window sum is independent of the others, so this splits across
+    // threads without touching the arithmetic — bit-identical to the old loop.
+    parallel_for(total_steps, jobs, [&](int lo, int hi) {
+        for (int step = lo; step < hi; ++step) {
+            const float* p = padded.data() + static_cast<size_t>(step) * stride;
+            float sum = 0.0f;
+            for (int j = 0; j < window; ++j) {
+                sum += p[j];
+            }
+            float avg = sum / static_cast<float>(window);
+            result[step] = 1.9f * (static_cast<float>(sigmoid(2.5 * avg)) - 0.5f);
         }
-        float avg = sum / static_cast<float>(window);
-        float out = 1.9f * (static_cast<float>(sigmoid(2.5 * avg)) - 0.5f);
-        result.push_back(out);
-    }
+    });
 
     return result;
 }
@@ -380,26 +447,36 @@ std::vector<float> hanning(int size) {
     return window;
 }
 
-// OPTIMIZED: Draw environment and return raw pixel data (no PNG encoding!)
-std::vector<unsigned char> draw_env_raw(
+// OPTIMIZED: Draw straight into a recycled slot surface (no PNG encoding, and
+// no per-frame allocation either).
+void draw_env_into(
+    RenderSlot& slot,
     const std::vector<std::vector<float>>& envs,
     const std::vector<Color>& fg_colors,
     const Color& bg_color,
     int width, int height,
     cairo_surface_t* bg_surface,
+    bool bg_needs_clear,
     const std::optional<std::array<double, 4>>& rect_norm,
     std::pair<double, double> bar_len_ratios,
     double fade_alpha,
     bool circular,
     const std::optional<CircularParams>& circular_params
 ) {
-    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
-    cairo_t* ctx = cairo_create(surface);
-    cairo_scale(ctx, width, height);
+    slot.begin_frame();
+    cairo_t* ctx = slot.ctx;
 
     if (bg_surface) {
         cairo_save(ctx);
         cairo_identity_matrix(ctx);
+        if (bg_needs_clear) {
+            // A see-through background used to land on a transparent ARGB32
+            // surface and reach FFmpeg premultiplied, i.e. blended toward
+            // black. Clearing first reproduces that on an opaque surface. Fully
+            // opaque images skip this and stay single-pass.
+            cairo_set_source_rgb(ctx, 0, 0, 0);
+            cairo_paint(ctx);
+        }
         cairo_set_source_surface(ctx, bg_surface, 0, 0);
         cairo_paint(ctx);
         cairo_restore(ctx);
@@ -510,21 +587,8 @@ std::vector<unsigned char> draw_env_raw(
         cairo_fill(ctx);
     }
 
-    cairo_destroy(ctx);
-
-    // Flush surface and copy raw pixel data
-    cairo_surface_flush(surface);
-    unsigned char* data = cairo_image_surface_get_data(surface);
-    int stride = cairo_image_surface_get_stride(surface);
-
-    // Copy to vector (Cairo ARGB32 is BGRA on little-endian)
-    std::vector<unsigned char> pixels(width * height * 4);
-    for (int y = 0; y < height; ++y) {
-        std::memcpy(pixels.data() + y * width * 4, data + y * stride, width * 4);
-    }
-
-    cairo_surface_destroy(surface);
-    return pixels;
+    // The writer thread pipes slot.pixels out as-is: no copy, no PNG, nothing.
+    cairo_surface_flush(slot.surface);
 }
 
 // Easing functions
@@ -537,43 +601,43 @@ double ease_elastic_in(double x) {
     return 1 - std::pow(2, 10 * (x - 1)) * std::cos((x * 10 - 10.75) * c);
 }
 
-// Render a single frame and return raw pixels
-FrameData render_frame_raw(int idx, const RenderState& state) {
+// Render a single frame into a recycled slot
+void render_frame_into(int idx, const RenderState& state, RenderSlot& slot) {
     double pos = idx * state.pos_factor;
     int off = static_cast<int>(pos);
     double loc = pos - off;
 
-    std::vector<std::vector<float>> denvs;
-    for (const auto& env : state.envs) {
+    // Reuse the slot's scratch vectors rather than allocating per frame.
+    auto& denvs = slot.denvs;
+    denvs.resize(state.envs.size());
+
+    for (size_t c = 0; c < state.envs.size(); ++c) {
+        const auto& env = state.envs[c];
+        const int n = static_cast<int>(env.size());
         int start1 = off * state.bars;
         int start2 = (off + 1) * state.bars;
 
-        std::vector<float> env1(state.bars, 0.0f);
-        std::vector<float> env2(state.bars, 0.0f);
-
-        for (int i = 0; i < state.bars; ++i) {
-            if (start1 + i < static_cast<int>(env.size())) env1[i] = env[start1 + i];
-            if (start2 + i < static_cast<int>(env.size())) env2[i] = env[start2 + i];
-        }
+        // env is zero-padded, so out-of-range reads are just zeros.
+        auto at = [&](int i) { return (i >= 0 && i < n) ? env[i] : 0.0f; };
 
         float maxval = 0.0f;
-        for (float v : env2) maxval = std::max(maxval, v);
+        for (int i = 0; i < state.bars; ++i) maxval = std::max(maxval, at(start2 + i));
         double maxvol = std::log10(1e-4 + maxval) * 10;
         double speedup = std::clamp(interpole(-6, 0.5, 0, 2, maxvol), 0.5, 2.0);
         double w = sigmoid(state.speed * speedup * (loc - 0.5));
 
-        std::vector<float> denv(state.bars);
+        auto& denv = denvs[c];
+        denv.resize(state.bars);
         for (int i = 0; i < state.bars; ++i) {
-            denv[i] = static_cast<float>((1 - w) * env1[i] + w * env2[i]);
+            denv[i] = static_cast<float>((1 - w) * at(start1 + i) + w * at(start2 + i));
             denv[i] *= state.smooth[i];
         }
-        denvs.push_back(std::move(denv));
     }
 
     // Compute fade alpha
     double fade_alpha = 0.0;
     auto ease = [&](double x) {
-        if (state.fade_easing == "elastic") return ease_elastic_in(x);
+        if (state.fade_elastic) return ease_elastic_in(x);
         return ease_linear(x);
     };
 
@@ -591,20 +655,19 @@ FrameData render_frame_raw(int idx, const RenderState& state) {
     }
 
     // Determine colors based on speaker
-    std::vector<Color> fg_colors_for_frame = state.fg_colors;
+    auto& fg_colors_for_frame = slot.fg_colors;
+    fg_colors_for_frame = state.fg_colors;
     std::optional<CircularParams> circular_params_for_frame = state.default_circular_params;
 
     if (!state.speaker_segments.empty()) {
         double t = state.seek_seconds + (idx / static_cast<double>(state.rate));
 
-        int pos_idx = -1;
-        for (size_t i = 0; i < state.speaker_segments.size(); ++i) {
-            if (state.speaker_segments[i].start <= t) {
-                pos_idx = static_cast<int>(i);
-            } else {
-                break;
-            }
-        }
+        // Segments are sorted by start time, so the last one starting at or
+        // before `t` is a binary search rather than a scan of the whole file.
+        int pos_idx = static_cast<int>(std::upper_bound(
+            state.speaker_segment_starts.begin(),
+            state.speaker_segment_starts.end(), t)
+            - state.speaker_segment_starts.begin()) - 1;
 
         Color neutral_color(1, 1, 1, 0.0);
         Color active_color = state.fg_colors[0];
@@ -655,11 +718,12 @@ FrameData render_frame_raw(int idx, const RenderState& state) {
         }
     }
 
-    auto pixels = draw_env_raw(denvs, fg_colors_for_frame, state.bg_color,
-             state.width, state.height, state.bg_surface, state.rect_norm,
-             state.bar_len_ratios, fade_alpha, state.circular, circular_params_for_frame);
+    draw_env_into(slot, denvs, fg_colors_for_frame, state.bg_color,
+             state.width, state.height, state.bg_surface, state.bg_needs_clear,
+             state.rect_norm, state.bar_len_ratios, fade_alpha, state.circular,
+             circular_params_for_frame);
 
-    return {idx, std::move(pixels)};
+    slot.index = idx;
 }
 
 // Parse SRTX timestamp
@@ -840,17 +904,26 @@ Color parse_color(const std::string& s) {
 class ProgressBar {
     int total;
     int current = 0;
-    std::mutex mtx;
     std::chrono::steady_clock::time_point start_time;
+    std::chrono::steady_clock::time_point last_draw;
 
 public:
-    ProgressBar(int total_) : total(total_), start_time(std::chrono::steady_clock::now()) {}
+    ProgressBar(int total_) : total(std::max(1, total_)),
+        start_time(std::chrono::steady_clock::now()),
+        last_draw(start_time - std::chrono::seconds(1)) {}
 
+    // Called from the writer thread only. Redrawing on every single frame was
+    // pure overhead on the hot path, so repaint at most ~20x per second.
     void update(int n = 1) {
-        std::lock_guard<std::mutex> lock(mtx);
         current += n;
-        int pct = (current * 100) / total;
         auto now = std::chrono::steady_clock::now();
+        if (current < total &&
+            now - last_draw < std::chrono::milliseconds(50)) {
+            return;
+        }
+        last_draw = now;
+
+        int pct = (current * 100) / total;
         auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - start_time).count();
         double rate = elapsed > 0 ? static_cast<double>(current) / elapsed : 0;
         int eta = rate > 0 ? static_cast<int>((total - current) / rate) : 0;
@@ -870,39 +943,86 @@ public:
     }
 };
 
-// OPTIMIZED: Bounded ordered frame buffer with proper synchronization
-class OrderedFrameBuffer {
-    std::map<int, FrameData> buffer;
+// Recycles a fixed set of render slots between the workers and the writer.
+// Acquiring blocks when every slot is in flight, which is what bounds memory
+// and applies backpressure when FFmpeg is the slower end of the pipe.
+class SlotPool {
+    std::vector<RenderSlot*> free_list;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool aborted = false;
+
+public:
+    explicit SlotPool(const std::vector<std::unique_ptr<RenderSlot>>& slots) {
+        free_list.reserve(slots.size());
+        for (const auto& s : slots) free_list.push_back(s.get());
+    }
+
+    // Returns nullptr once the run is shutting down.
+    RenderSlot* acquire() {
+        std::unique_lock<std::mutex> lock(mtx);
+        cv.wait(lock, [&]() { return aborted || !free_list.empty(); });
+        if (aborted) return nullptr;
+        RenderSlot* s = free_list.back();
+        free_list.pop_back();
+        return s;
+    }
+
+    void release(RenderSlot* s) {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            free_list.push_back(s);
+        }
+        cv.notify_one();
+    }
+
+    // Frees workers parked on an empty pool so shutdown can't hang.
+    void abort() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            aborted = true;
+        }
+        cv.notify_all();
+    }
+};
+
+// Workers finish frames out of order; FFmpeg needs them in order. Completed
+// slots land here and the writer pulls them one index at a time.
+class OrderedSink {
+    std::map<int, RenderSlot*> ready;
     std::mutex mtx;
     std::condition_variable cv;
     int next_frame = 0;
-    const size_t max_buffer_size;
+    bool aborted = false;
 
 public:
-    OrderedFrameBuffer(size_t max_size = 64) : max_buffer_size(max_size) {}
-
-    void add_frame(FrameData&& frame) {
-        std::unique_lock<std::mutex> lock(mtx);
-        // Wait if buffer is too far ahead (backpressure)
-        cv.wait(lock, [&]() {
-            return buffer.size() < max_buffer_size;
-        });
-        buffer[frame.index] = std::move(frame);
-        cv.notify_all();  // Wake up consumer and potentially other producers
+    void publish(RenderSlot* slot) {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            ready[slot->index] = slot;
+        }
+        cv.notify_all();
     }
 
-    // Atomic wait-and-get: waits for the next frame and returns it
-    FrameData wait_and_get_next() {
+    // Blocks until frame `next_frame` is available. Returns nullptr if the run
+    // was aborted (e.g. FFmpeg died and the pipe went away).
+    RenderSlot* wait_next() {
         std::unique_lock<std::mutex> lock(mtx);
-        cv.wait(lock, [&]() {
-            return buffer.find(next_frame) != buffer.end();
-        });
-        auto it = buffer.find(next_frame);
-        FrameData result = std::move(it->second);
-        buffer.erase(it);
+        cv.wait(lock, [&]() { return aborted || ready.count(next_frame) > 0; });
+        if (aborted) return nullptr;
+        auto it = ready.find(next_frame);
+        RenderSlot* slot = it->second;
+        ready.erase(it);
         ++next_frame;
-        cv.notify_all();  // Signal producers that space is available
-        return result;
+        return slot;
+    }
+
+    void abort() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            aborted = true;
+        }
+        cv.notify_all();
     }
 };
 
@@ -936,7 +1056,8 @@ void visualize(
     std::optional<std::array<double, 3>> circular_center,
     double circular_amp_span,
     const std::map<std::string, std::array<double, 3>>& speaker_centers,
-    int jobs
+    int jobs,
+    const std::string& preset
 ) {
     // Read audio
     int channels = 1;
@@ -993,7 +1114,7 @@ void visualize(
 
     std::vector<std::vector<float>> envs;
     for (const auto& wav : wavs) {
-        auto env = envelope(wav, window, stride);
+        auto env = envelope(wav, window, stride, jobs);
         std::vector<float> padded(bars / 2, 0.0f);
         padded.insert(padded.end(), env.begin(), env.end());
         for (int i = 0; i < 2 * bars; ++i) padded.push_back(0.0f);
@@ -1009,6 +1130,7 @@ void visualize(
 
     // Load background image
     cairo_surface_t* bg_surface = nullptr;
+    bool bg_needs_clear = false;
     if (bg_image) {
         std::string tmp_png = tmp_dir + "/bg_temp.png";
         try {
@@ -1020,6 +1142,21 @@ void visualize(
                 cairo_surface_destroy(bg_surface);
                 bg_surface = nullptr;
                 fatal("Failed to load background image: " + *bg_image);
+            }
+            // Decide once whether frames need clearing before the background is
+            // painted, so the per-frame path stays as cheap as possible.
+            if (cairo_image_surface_get_format(bg_surface) == CAIRO_FORMAT_ARGB32) {
+                cairo_surface_flush(bg_surface);
+                const unsigned char* d = cairo_image_surface_get_data(bg_surface);
+                int bstride = cairo_image_surface_get_stride(bg_surface);
+                int bw = cairo_image_surface_get_width(bg_surface);
+                int bh = cairo_image_surface_get_height(bg_surface);
+                for (int y = 0; y < bh && !bg_needs_clear; ++y) {
+                    const uint32_t* row = reinterpret_cast<const uint32_t*>(d + static_cast<size_t>(y) * bstride);
+                    for (int x = 0; x < bw; ++x) {
+                        if ((row[x] >> 24) != 0xFF) { bg_needs_clear = true; break; }
+                    }
+                }
             }
         } catch (const std::exception& e) {
             fatal(std::string("Failed to process background image: ") + e.what());
@@ -1109,13 +1246,16 @@ void visualize(
     state.height = height;
     state.pos_factor = pos_factor;
     state.bg_surface = bg_surface;
+    state.bg_needs_clear = bg_needs_clear;
     state.rect_norm = rect_norm;
     state.bar_len_ratios = bar_ratio;
     state.total_frames = frames;
     state.fade_in_frames = fade_in_frames;
     state.fade_out_frames = fade_out_frames;
-    state.fade_easing = fade_easing;
+    state.fade_elastic = (fade_easing == "elastic");
     state.speaker_segments = speaker_segments;
+    state.speaker_segment_starts.reserve(speaker_segments.size());
+    for (const auto& seg : speaker_segments) state.speaker_segment_starts.push_back(seg.start);
     state.speaker_color_map = speaker_color_map;
     state.speaker_layout_map = speaker_layout_map;
     state.seek_seconds = seek.value_or(0.0);
@@ -1124,10 +1264,12 @@ void visualize(
 
     std::cout << "Rendering " << frames << " frames with " << jobs << " worker(s) (optimized)..." << std::endl;
 
-    // Build FFmpeg command for piped raw video input
+    // Build FFmpeg command for piped raw video input. Surfaces are opaque, so
+    // bgr0 tells swscale to ignore the padding byte instead of carrying an
+    // alpha channel it would only discard.
     std::ostringstream ffmpeg_cmd;
     ffmpeg_cmd << "ffmpeg -y -loglevel warning "
-               << "-f rawvideo -pix_fmt bgra "
+               << "-f rawvideo -pix_fmt bgr0 "
                << "-s " << width << "x" << height << " "
                << "-r " << rate << " "
                << "-i - ";
@@ -1142,60 +1284,120 @@ void visualize(
     }
 
     // Output options
-    ffmpeg_cmd << "-c:v libx264 -crf 20 -pix_fmt yuv420p "
+    ffmpeg_cmd << "-c:v libx264 -preset " << preset << " -crf 20 -pix_fmt yuv420p "
                << "-c:a aac -b:a 192k "
                << "-shortest -movflags +faststart "
                << "'" << out << "'";
+
+    // A dead FFmpeg must surface as a write error, not as SIGPIPE killing us
+    // mid-render.
+    signal(SIGPIPE, SIG_IGN);
 
     FILE* ffmpeg_pipe = popen(ffmpeg_cmd.str().c_str(), "w");
     if (!ffmpeg_pipe) {
         fatal("Failed to open FFmpeg pipe");
     }
+    // Frames are written whole, so stdio's buffer would only add a copy.
+    setvbuf(ffmpeg_pipe, nullptr, _IONBF, 0);
+    int ffmpeg_fd = fileno(ffmpeg_pipe);
 
-    ProgressBar progress(frames);
+    // One slot per worker keeps everyone busy; the extras absorb the jitter of
+    // frames completing out of order. Capped so 4K runs stay reasonable.
+    const size_t frame_bytes = static_cast<size_t>(width) * height * 4;
+    const size_t mem_cap = 512u * 1024 * 1024;
+    int slot_count = std::clamp(jobs + 4, 2,
+        std::max(2, static_cast<int>(mem_cap / std::max<size_t>(frame_bytes, 1))));
 
-    // Simple batch-based parallel rendering
-    const int batch_size = jobs * 4;  // Process 4 frames per worker per batch
-    std::vector<FrameData> batch_frames(batch_size);
-
-    for (int batch_start = 0; batch_start < frames; batch_start += batch_size) {
-        int batch_end = std::min(batch_start + batch_size, frames);
-        int batch_count = batch_end - batch_start;
-
-        // Resize batch if needed
-        if (batch_count != static_cast<int>(batch_frames.size())) {
-            batch_frames.resize(batch_count);
-        }
-
-        // Render batch in parallel
-        std::vector<std::thread> workers;
-        std::atomic<int> next_idx{0};
-
-        for (int w = 0; w < jobs; ++w) {
-            workers.emplace_back([&, batch_start]() {
-                while (true) {
-                    int local_idx = next_idx.fetch_add(1);
-                    if (local_idx >= batch_count) break;
-                    int global_idx = batch_start + local_idx;
-                    batch_frames[local_idx] = render_frame_raw(global_idx, state);
-                }
-            });
-        }
-
-        for (auto& w : workers) {
-            w.join();
-        }
-
-        // Write batch to FFmpeg in order
-        for (int i = 0; i < batch_count; ++i) {
-            fwrite(batch_frames[i].pixels.data(), 1, batch_frames[i].pixels.size(), ffmpeg_pipe);
-            progress.update();
+    std::vector<std::unique_ptr<RenderSlot>> slots;
+    slots.reserve(slot_count);
+    for (int i = 0; i < slot_count; ++i) {
+        slots.push_back(std::make_unique<RenderSlot>());
+        slots.back()->init(width, height);
+        if (cairo_surface_status(slots.back()->surface) != CAIRO_STATUS_SUCCESS) {
+            fatal("Failed to allocate render surface (frame too large?)");
         }
     }
 
+    SlotPool pool(slots);
+    OrderedSink sink;
+    ProgressBar progress(frames);
+    std::atomic<int> next_index{0};
+    std::atomic<bool> failed{false};
+
+    // Render workers. Each grabs a slot *before* claiming a frame index, which
+    // guarantees whoever holds the lowest outstanding index can always make
+    // progress -- so the pool can never deadlock against the writer.
+    std::vector<std::thread> workers;
+    workers.reserve(jobs);
+    for (int w = 0; w < jobs; ++w) {
+        workers.emplace_back([&]() {
+            while (!failed.load(std::memory_order_relaxed)) {
+                RenderSlot* slot = pool.acquire();
+                if (!slot) break;  // shutting down
+                int idx = next_index.fetch_add(1);
+                if (idx >= frames) {
+                    pool.release(slot);
+                    break;
+                }
+                render_frame_into(idx, state, *slot);
+                sink.publish(slot);
+            }
+        });
+    }
+
+    // Writer thread is this thread: pull frames in order and stream them to
+    // FFmpeg while the workers keep rendering ahead. Rendering and encoding now
+    // overlap instead of taking turns.
+    for (int i = 0; i < frames; ++i) {
+        RenderSlot* slot = sink.wait_next();
+        if (!slot) break;
+
+        bool ok = true;
+        if (slot->stride == width * 4) {
+            // Cairo packs 32bpp rows tightly, so the whole frame is one write.
+            const unsigned char* p = slot->pixels;
+            size_t left = frame_bytes;
+            while (left > 0) {
+                ssize_t n = write(ffmpeg_fd, p, left);
+                if (n <= 0) { ok = false; break; }
+                p += n;
+                left -= static_cast<size_t>(n);
+            }
+        } else {
+            for (int y = 0; y < height && ok; ++y) {
+                const unsigned char* p = slot->pixels + static_cast<size_t>(y) * slot->stride;
+                size_t left = static_cast<size_t>(width) * 4;
+                while (left > 0) {
+                    ssize_t n = write(ffmpeg_fd, p, left);
+                    if (n <= 0) { ok = false; break; }
+                    p += n;
+                    left -= static_cast<size_t>(n);
+                }
+            }
+        }
+
+        pool.release(slot);
+        if (!ok) {
+            failed.store(true, std::memory_order_relaxed);
+            sink.abort();
+            break;
+        }
+        progress.update();
+    }
+
+    // Drain the workers before tearing down the slots they draw into.
+    next_index.store(frames);
+    pool.abort();
+    sink.abort();
+    for (auto& w : workers) w.join();
+
     progress.finish();
 
-    pclose(ffmpeg_pipe);
+    int status = pclose(ffmpeg_pipe);
+    if (status != 0) {
+        if (bg_surface) cairo_surface_destroy(bg_surface);
+        fatal("FFmpeg failed to encode the video.");
+    }
 
     if (bg_surface) {
         cairo_surface_destroy(bg_surface);
@@ -1243,6 +1445,9 @@ Options:
   --circular-amp-span N     Amplitude span for circular bars (default: 0.30)
   --speaker-center LABEL X Y R   Map speaker to circular position
   -j, --jobs N          Number of parallel workers (default: CPU count)
+  --preset NAME         x264 encoding preset (default: medium). Encoding is
+                        usually the bottleneck, so 'veryfast' or 'superfast'
+                        cut total time noticeably at some quality/size cost.
   -h, --help            Show this help message
 )" << std::endl;
 }
@@ -1277,6 +1482,7 @@ int main(int argc, char* argv[]) {
     std::map<std::string, std::array<double, 3>> speaker_centers;
     int jobs = std::thread::hardware_concurrency();
     if (jobs == 0) jobs = 1;
+    std::string preset = "medium";  // x264 default; --preset trades quality for speed
 
     std::string audio_path;
     std::string out_path = "out.mp4";
@@ -1347,6 +1553,8 @@ int main(int argc, char* argv[]) {
             speaker_centers[label] = {{x, y, r}};
         } else if (arg == "-j" || arg == "--jobs") {
             jobs = std::stoi(args[++i]);
+        } else if (arg == "--preset") {
+            preset = args[++i];
         } else if (arg[0] != '-') {
             if (audio_path.empty()) {
                 audio_path = arg;
@@ -1382,7 +1590,7 @@ int main(int argc, char* argv[]) {
             inward, outward,
             fade_in, fade_out, fade_easing,
             srtx, circular, circular_center, circular_amp_span,
-            speaker_centers, jobs
+            speaker_centers, jobs, preset
         );
     } catch (const std::exception& e) {
         fatal(e.what());
